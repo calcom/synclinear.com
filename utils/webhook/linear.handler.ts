@@ -29,6 +29,105 @@ import {
 import { ApiError, getIssueUpdateError } from "../errors";
 import { Issue, User } from "@octokit/webhooks-types";
 
+/**
+ * Helper function to create a GitHub issue with transaction safety
+ */
+async function createGitHubIssueWithTransaction(
+    data: any,
+    teamId: string,
+    repoId: bigint,
+    issuesEndpoint: string,
+    defaultHeaders: any,
+    ticketName: string,
+    modifiedDescription: string,
+    url: string,
+    assignee: any
+) {
+    // Use transaction to prevent race conditions
+    const txResult = await prisma.$transaction(async (tx) => {
+        // Check again for existing issue within transaction
+        const existingIssue = await tx.syncedIssue.findFirst({
+            where: {
+                linearIssueId: data.id,
+                linearTeamId: teamId
+            }
+        });
+
+        if (existingIssue) {
+            return { exists: true, issueId: existingIssue.githubIssueId };
+        }
+
+        // Reserve the record by creating it with temporary values
+        const placeholder = await tx.syncedIssue.create({
+            data: {
+                githubIssueId: 0, // Temporary value
+                linearIssueId: data.id,
+                linearTeamId: teamId,
+                githubIssueNumber: 0, // Temporary value
+                linearIssueNumber: data.number,
+                githubRepoId: repoId
+            }
+        });
+
+        return { exists: false, placeholderId: placeholder.id };
+    });
+
+    if (txResult.exists) {
+        const reason = `Skipping issue create: ${data.id} exists as ${txResult.issueId}`;
+        console.log(reason);
+        return { success: false, reason };
+    }
+
+    // Now create the GitHub issue outside the transaction
+    let createdIssueResponse;
+    try {
+        createdIssueResponse = await got.post(issuesEndpoint, {
+            headers: defaultHeaders,
+            json: {
+                title: `[${ticketName}] ${data.title}`,
+                body: `${
+                    modifiedDescription ?? ""
+                }\n\n<sub>${getSyncFooter()} | [${ticketName}](${url})</sub>`,
+                ...(data.assigneeId &&
+                    assignee?.githubUsername && {
+                        assignees: [assignee?.githubUsername]
+                    })
+            }
+        });
+    } catch (error) {
+        // If GitHub API fails, delete the placeholder
+        await prisma.syncedIssue.delete({
+            where: { id: txResult.placeholderId }
+        });
+        throw error;
+    }
+
+    if (createdIssueResponse.statusCode > 201) {
+        // If GitHub API fails, delete the placeholder
+        await prisma.syncedIssue.delete({
+            where: { id: txResult.placeholderId }
+        });
+        const reason = `Failed to create issue for ${data.id} with status ${createdIssueResponse.statusCode}.`;
+        console.log(reason);
+        throw new ApiError(reason, 500);
+    }
+
+    const createdIssueData: components["schemas"]["issue"] = JSON.parse(
+        createdIssueResponse.body
+    );
+
+    // Update the placeholder with real values
+    const syncedIssue = await prisma.syncedIssue.update({
+        where: { id: txResult.placeholderId },
+        data: {
+            githubIssueId: createdIssueData.id,
+            githubIssueNumber: createdIssueData.number
+        }
+    });
+
+    return { success: true, createdIssueData, syncedIssue };
+}
+
 export async function linearWebhookHandler(
     body: LinearWebhookPayload,
     originIp: string
@@ -234,12 +333,6 @@ export async function linearWebhookHandler(
             data.labelIds?.includes(publicLabelId)
         ) {
             // Public label added to an issue
-            if (syncedIssue) {
-                const reason = `Skipping issue create: ${data.id} exists as ${syncedIssue.githubIssueId}`;
-                console.log(reason);
-                return reason;
-            }
-
             let markdown = data.description;
 
             // Re-fetching the issue description returns it with public image URLs
@@ -260,19 +353,24 @@ export async function linearWebhookHandler(
                 select: { githubUsername: true }
             });
 
-            const createdIssueResponse = await got.post(issuesEndpoint, {
-                headers: defaultHeaders,
-                json: {
-                    title: `[${ticketName}] ${data.title}`,
-                    body: `${
-                        modifiedDescription ?? ""
-                    }\n\n<sub>${getSyncFooter()} | [${ticketName}](${url})</sub>`,
-                    ...(data.assigneeId &&
-                        assignee?.githubUsername && {
-                            assignees: [assignee?.githubUsername]
-                        })
-                }
-            });
+            // Use transaction-safe helper to create GitHub issue
+            const createResult = await createGitHubIssueWithTransaction(
+                data,
+                data.teamId,
+                repoId,
+                issuesEndpoint,
+                defaultHeaders,
+                ticketName,
+                modifiedDescription,
+                url,
+                assignee
+            );
+
+            if (!createResult.success) {
+                return createResult.reason;
+            }
+
+            const { createdIssueData, syncedIssue: newSyncedIssue } = createResult;
 
             if (
                 !syncs.some(
@@ -287,16 +385,6 @@ export async function linearWebhookHandler(
                 );
             }
 
-            if (createdIssueResponse.statusCode > 201) {
-                const reason = `Failed to create issue for ${data.id} with status ${createdIssueResponse.statusCode}.`;
-                console.log(reason);
-                throw new ApiError(reason, 500);
-            }
-
-            const createdIssueData: components["schemas"]["issue"] = JSON.parse(
-                createdIssueResponse.body
-            );
-
             const linearIssue = await linear.issue(data.id);
 
             const attachmentQuery = getAttachmentQuery(
@@ -305,31 +393,20 @@ export async function linearWebhookHandler(
                 repoFullName
             );
 
-            await Promise.all([
-                linearQuery(attachmentQuery, linearKey).then(response => {
-                    if (!response?.data?.attachmentCreate?.success) {
-                        console.log(
-                            `Failed to add attachment to ${ticketName} for ${
-                                createdIssueData.id
-                            }: ${response?.error || ""}.`
-                        );
-                    } else {
-                        console.log(
-                            `Created attachment on ${ticketName} for ${createdIssueData.id}.`
-                        );
-                    }
-                }),
-                prisma.syncedIssue.create({
-                    data: {
-                        githubIssueId: createdIssueData.id,
-                        linearIssueId: data.id,
-                        linearTeamId: data.teamId,
-                        githubIssueNumber: createdIssueData.number,
-                        linearIssueNumber: data.number,
-                        githubRepoId: repoId
-                    }
-                })
-            ] as Promise<void>[]);
+            // Add attachment to Linear issue (synced issue already created in transaction)
+            await linearQuery(attachmentQuery, linearKey).then(response => {
+                if (!response?.data?.attachmentCreate?.success) {
+                    console.log(
+                        `Failed to add attachment to ${ticketName} for ${
+                            createdIssueData.id
+                        }: ${response?.error || ""}.`
+                    );
+                } else {
+                    console.log(
+                        `Created attachment on ${ticketName} for ${createdIssueData.id}.`
+                    );
+                }
+            });
 
             // Apply all labels to newly-created issue
             const labelIds = data.labelIds.filter(id => id != publicLabelId);
@@ -984,12 +1061,6 @@ export async function linearWebhookHandler(
                 return reason;
             }
 
-            if (syncedIssue) {
-                const reason = `Skipping create after label: ${ticketName} exists as ${syncedIssue.githubIssueId}.`;
-                console.log(reason);
-                return reason;
-            }
-
             if (data.id?.includes(GITHUB.UUID_SUFFIX)) {
                 const reason = skipReason("issue", data.id, true);
                 console.log(reason);
@@ -1015,29 +1086,24 @@ export async function linearWebhookHandler(
                 select: { githubUsername: true }
             });
 
-            const createdIssueResponse = await got.post(issuesEndpoint, {
-                headers: defaultHeaders,
-                json: {
-                    title: `[${ticketName}] ${data.title}`,
-                    body: `${
-                        modifiedDescription ?? ""
-                    }\n\n<sub>${getSyncFooter()} | [${ticketName}](${url})</sub>`,
-                    ...(data.assigneeId &&
-                        assignee?.githubUsername && {
-                            assignees: [assignee?.githubUsername]
-                        })
-                }
-            });
+            // Use transaction-safe helper to create GitHub issue
+            const createResult = await createGitHubIssueWithTransaction(
+                data,
+                data.teamId,
+                repoId,
+                issuesEndpoint,
+                defaultHeaders,
+                ticketName,
+                modifiedDescription,
+                url,
+                assignee
+            );
 
-            if (createdIssueResponse.statusCode > 201) {
-                const reason = `Failed to create issue for ${data.id} with status ${createdIssueResponse.statusCode}.`;
-                console.log(reason);
-                throw new ApiError(reason, 500);
+            if (!createResult.success) {
+                return createResult.reason;
             }
 
-            const createdIssueData: components["schemas"]["issue"] = JSON.parse(
-                createdIssueResponse.body
-            );
+            const { createdIssueData } = createResult;
 
             const attachmentQuery = getAttachmentQuery(
                 data.id,
@@ -1045,31 +1111,20 @@ export async function linearWebhookHandler(
                 repoFullName
             );
 
-            await Promise.all([
-                linearQuery(attachmentQuery, linearKey).then(response => {
-                    if (!response?.data?.attachmentCreate?.success) {
-                        console.log(
-                            `Failed to add attachment to ${ticketName} for ${
-                                createdIssueData.id
-                            }: ${response?.error || ""}.`
-                        );
-                    } else {
-                        console.log(
-                            `Created attachment on ${ticketName} for ${createdIssueData.id}.`
-                        );
-                    }
-                }),
-                prisma.syncedIssue.create({
-                    data: {
-                        githubIssueId: createdIssueData.id,
-                        linearIssueId: data.id,
-                        linearTeamId: data.teamId,
-                        githubIssueNumber: createdIssueData.number,
-                        linearIssueNumber: data.number,
-                        githubRepoId: repoId
-                    }
-                })
-            ] as Promise<void>[]);
+            // Add attachment to Linear issue (synced issue already created in transaction)
+            await linearQuery(attachmentQuery, linearKey).then(response => {
+                if (!response?.data?.attachmentCreate?.success) {
+                    console.log(
+                        `Failed to add attachment to ${ticketName} for ${
+                            createdIssueData.id
+                        }: ${response?.error || ""}.`
+                    );
+                } else {
+                    console.log(
+                        `Created attachment on ${ticketName} for ${createdIssueData.id}.`
+                    );
+                }
+            });
 
             // Apply all labels to newly-created issue
             const labelIds = data.labelIds.filter(id => id != publicLabelId);

@@ -23,6 +23,11 @@ model SyncedIssue {
     githubRepoId BigInt
     GitHubRepo   GitHubRepo @relation(fields: [githubRepoId], references: [repoId])
 
+    @@unique([linearIssueId, githubIssueId])
+    @@unique([linearTeamId, linearIssueId])
+    @@unique([githubRepoId, githubIssueNumber])
+    @@index([linearTeamId, linearIssueId])
+    @@index([githubRepoId, githubIssueNumber])
     @@map("synced_issues")
 }
 
@@ -53,6 +58,8 @@ model GitHubRepo {
     repoName String
 
     webhookSecret String
+    webhookSecretCreatedAt DateTime @default(now())
+    webhookSecretExpiresAt DateTime?
 
     Sync Sync[]
 
@@ -111,4 +118,17 @@ model Milestone {
 
     @@unique([milestoneId, githubRepoId, cycleId, linearTeamId])
     @@map("milestones")
+}
+
+model WebhookEvent {
+    id String @id @default(cuid())
+
+    platform  String // "linear" or "github"
+    eventId   String // Linear-Delivery or X-GitHub-Delivery header
+    status    String @default("processing") // "processing", "completed", "failed"
+    createdAt DateTime @default(now())
+    
+    @@unique([platform, eventId])
+    @@index([createdAt])
+    @@map("webhook_events")
 }
