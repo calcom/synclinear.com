@@ -16,13 +16,24 @@ export default async function handle(
     const { repoId, repoName, webhookSecret } = JSON.parse(req.body);
 
     try {
+        // Calculate expiration date (30 days from now)
+        const expiresAt = new Date();
+        expiresAt.setDate(expiresAt.getDate() + 30);
+
         const result = await prisma.gitHubRepo.upsert({
             where: { repoId: repoId },
-            update: { repoName, webhookSecret },
+            update: { 
+                repoName, 
+                webhookSecret,
+                webhookSecretCreatedAt: new Date(),
+                webhookSecretExpiresAt: expiresAt
+            },
             create: {
                 repoId,
                 repoName,
-                webhookSecret
+                webhookSecret,
+                webhookSecretCreatedAt: new Date(),
+                webhookSecretExpiresAt: expiresAt
             }
         });
 

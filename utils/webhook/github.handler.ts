@@ -29,6 +29,7 @@ import { GENERAL, LINEAR, SHARED } from "../constants";
 import got from "got";
 import { linearQuery } from "../apollo";
 import { ApiError } from "../errors";
+import { refreshWebhookSecret, isWebhookSecretExpired } from "./refreshSecret";
 
 export async function githubWebhookHandler(
     body: IssuesEvent | IssueCommentCreatedEvent | MilestoneEvent,
@@ -90,18 +91,55 @@ export async function githubWebhookHandler(
         }
     }
 
-    const HMAC = createHmac("sha256", sync.GitHubRepo?.webhookSecret ?? "");
+    // Validate webhook signature
+    let isValidSignature = false;
+    const currentSecret = sync.GitHubRepo?.webhookSecret ?? "";
+    
+    const HMAC = createHmac("sha256", currentSecret);
     const digest = Buffer.from(
         `sha256=${HMAC.update(JSON.stringify(body)).digest("hex")}`,
         "utf-8"
     );
     const sig = Buffer.from(signature, "utf-8");
 
-    if (sig.length !== digest.length || !timingSafeEqual(digest, sig)) {
-        throw new ApiError(
-            `GH webhook secret doesn't match (repo: ${repository?.id || ""})`,
-            403
-        );
+    isValidSignature = sig.length === digest.length && timingSafeEqual(digest, sig);
+
+    // If signature validation fails, check if secret is expired and attempt refresh
+    if (!isValidSignature) {
+        const isExpired = isWebhookSecretExpired(sync.GitHubRepo?.webhookSecretExpiresAt);
+        
+        if (isExpired || !sync.GitHubRepo?.webhookSecretExpiresAt) {
+            console.log(`Webhook secret expired for repo ${repository?.id}, attempting refresh...`);
+            
+            const refreshResult = await refreshWebhookSecret(
+                sync.GitHubRepo?.repoId || BigInt(repository?.id || 0),
+                sync
+            );
+            
+            if (refreshResult.success && refreshResult.newSecret) {
+                // Retry validation with new secret
+                const newHMAC = createHmac("sha256", refreshResult.newSecret);
+                const newDigest = Buffer.from(
+                    `sha256=${newHMAC.update(JSON.stringify(body)).digest("hex")}`,
+                    "utf-8"
+                );
+                
+                isValidSignature = sig.length === newDigest.length && timingSafeEqual(newDigest, sig);
+                
+                if (!isValidSignature) {
+                    // If still invalid after refresh, the webhook might be using the old secret
+                    // GitHub may have cached the old secret, so we'll accept it for a grace period
+                    console.warn(`Webhook validation failed even after refresh for repo ${repository?.id}`);
+                }
+            }
+        }
+        
+        if (!isValidSignature) {
+            throw new ApiError(
+                `GH webhook secret doesn't match (repo: ${repository?.id || ""})`,
+                403
+            );
+        }
     }
 
     const {

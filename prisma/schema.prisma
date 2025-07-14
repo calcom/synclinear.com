@@ -58,6 +58,8 @@ model GitHubRepo {
     repoName String
 
     webhookSecret String
+    webhookSecretCreatedAt DateTime @default(now())
+    webhookSecretExpiresAt DateTime?
 
     Sync Sync[]
 

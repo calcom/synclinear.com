@@ -169,11 +169,10 @@ const GitHubAuthButton = ({
         if (!chosenRepo || deployed) return;
 
         const webhookSecret = `${uuid()}`;
-        saveGitHubContext(chosenRepo, webhookSecret, gitHubToken).catch(err =>
-            alert(`Error saving repo to DB: ${err}`)
-        );
-
-        setGitHubWebook(gitHubToken, chosenRepo, webhookSecret)
+        
+        // First save to database, then create webhook on GitHub
+        saveGitHubContext(chosenRepo, webhookSecret, gitHubToken)
+            .then(() => setGitHubWebook(gitHubToken, chosenRepo, webhookSecret))
             .then(res => {
                 if (res.errors) {
                     alert(res.errors[0].message);
