@@ -29,7 +29,7 @@ If you prefer to host your own database and webhook consumer, we offer one-click
 
 [![Deploy on Railway](https://railway.app/button.svg)](https://railway.app/new/template/L__0PR?referralCode=ted)
 
-For finer-grained control, please see the [self-hosting instructions](Setup.md).
+For finer-grained control, please see the [self-hosting instructions](SELF-HOSTING.md).
 
 If you need any help, please check for related [issues](https://github.com/calcom/synclinear.com/issues) or open a new one.
 
