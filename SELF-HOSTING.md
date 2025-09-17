@@ -8,7 +8,7 @@ Welcome to the self-hosting page for **SyncLinear.com**. If something doesn't se
 
 1. Copy the environment file with `cp .env.example .env`
 2. If you'll be sharing your instance with teammates, you'll need to create OAuth apps for both GitHub (under your org > developer settings) and [Linear](https://linear.app/settings/api/applications/new). Replace `NEXT_PUBLIC_LINEAR_OAUTH_ID` and `NEXT_PUBLIC_GITHUB_OAUTH_ID` with your OAuth app IDs (safe to share publicly). Populate the `GITHUB_OAUTH_SECRET` and `LINEAR_OAUTH_SECRET` environment variables ([.env](/.env.example)) with your OAuth secrets. Keep these secret!
-3. Generate an `ENCRYPTION_KEY` by running `node` in a terminal then `crypto.randomBytes(16).toString("hex")`.
+3. Generate an `ENCRYPTION_KEY` by running `node -p "crypto.randomBytes(16).toString('hex')"` in a terminal.
 
 ### Database
 
